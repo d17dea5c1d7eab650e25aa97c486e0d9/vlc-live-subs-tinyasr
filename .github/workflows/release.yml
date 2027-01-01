@@ -1,0 +1,158 @@
+name: Release Installers (macOS, Windows, Linux)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+# Builds only read the repository; only the publish job may write the release.
+permissions:
+  contents: read
+
+jobs:
+  build-macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-latest
+            target: aarch64-apple-darwin
+            arch: arm64
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Install build dependencies
+        run: brew install cmake || true
+      - name: Build release binary
+        run: cargo build --release --target ${{ matrix.target }}
+      - name: Check the binary is not tuned to this machine
+        run: bash packaging/check-cpu-baseline.sh "target/${{ matrix.target }}/release"
+      - name: Package .dmg, standalone binary, and .tar.gz
+        run: |
+          chmod +x packaging/macos/build-dmg.sh packaging/install.sh
+          ./packaging/macos/build-dmg.sh "target/${{ matrix.target }}/release/vlc-live-subs" "${{ matrix.arch }}" dist
+          cp "target/${{ matrix.target }}/release/vlc-live-subs" "dist/vlc-live-subs-macos-${{ matrix.arch }}"
+          mkdir -p stage_tar
+          cp "target/${{ matrix.target }}/release/vlc-live-subs" packaging/install.sh README.md stage_tar/
+          tar -czf "dist/vlc-live-subs-macos-${{ matrix.arch }}.tar.gz" -C stage_tar .
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: macos-${{ matrix.arch }}
+          path: dist/*
+
+  build-linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            deb_arch: amd64
+            arch: x86_64
+          - runner: ubuntu-22.04-arm
+            deb_arch: arm64
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake clang libclang-dev pkg-config libssl-dev libvulkan-dev
+      - name: Build release binary
+        run: cargo build --release
+      - name: Check the binary is not tuned to this machine
+        run: bash packaging/check-cpu-baseline.sh target/release
+      - name: Install it and play the test stream
+        run: bash packaging/smoke-test.sh target/release/vlc-live-subs
+      - name: Package .deb, standalone binary, and .tar.gz
+        run: |
+          chmod +x packaging/linux/build-deb.sh packaging/install.sh
+          VERSION="${GITHUB_REF_NAME#v}"
+          case "$VERSION" in [0-9]*) ;; *) VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)" ;; esac
+          ./packaging/linux/build-deb.sh target/release/vlc-live-subs ${{ matrix.deb_arch }} "$VERSION" dist
+          cp target/release/vlc-live-subs dist/vlc-live-subs-linux-${{ matrix.arch }}
+          mkdir -p stage_tar
+          cp target/release/vlc-live-subs packaging/install.sh README.md stage_tar/
+          tar -czf dist/vlc-live-subs-linux-${{ matrix.arch }}.tar.gz -C stage_tar .
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: linux-${{ matrix.arch }}
+          path: dist/*
+
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Ensure LLVM, CMake, and Inno Setup 6
+        shell: pwsh
+        run: |
+          if (!(Test-Path "C:\Program Files\LLVM\bin\libclang.dll")) {
+            choco install llvm --no-progress -y
+          }
+          if (!(Get-Command cmake -ErrorAction SilentlyContinue)) {
+            choco install cmake --no-progress -y
+          }
+          if (!(Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup --no-progress -y
+          }
+      - name: Build release binary
+        shell: pwsh
+        run: |
+          $env:LIBCLANG_PATH = "C:\Program Files\LLVM\bin"
+          $env:RUSTFLAGS = "-C target-feature=+crt-static"
+          cargo build --release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Check the binary is not tuned to this machine
+        shell: bash
+        run: bash packaging/check-cpu-baseline.sh target/release
+      - name: Install it and play the test stream
+        shell: bash
+        run: bash packaging/smoke-test.sh target/release/vlc-live-subs.exe
+      - name: Build Windows Setup .exe (Inno Setup), standalone .exe, and .zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist, stage_zip | Out-Null
+          $Ver = if ($env:GITHUB_REF_NAME -like "v*") { $env:GITHUB_REF_NAME.Substring(1) } else { (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"' | Select-Object -First 1).Matches[0].Groups[1].Value }
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "/DMyAppVersion=$Ver" packaging\windows\vlc-live-subs.iss
+          Copy-Item target\release\vlc-live-subs.exe -Destination dist\vlc-live-subs-windows-x86_64.exe
+          Copy-Item target\release\vlc-live-subs.exe, packaging\install.ps1, README.md -Destination stage_zip
+          Compress-Archive -Path stage_zip\* -DestinationPath dist\vlc-live-subs-windows-x86_64.zip -Force
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: windows-x86_64
+          path: dist/*
+
+  publish-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-macos, build-linux, build-windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Copy universal installer scripts
+        run: |
+          mkdir -p artifacts
+          cp packaging/install.sh packaging/install.ps1 artifacts/
+      - name: Write SHA256SUMS for every release file
+        run: |
+          cd artifacts
+          sha256sum -- * > SHA256SUMS
+          cat SHA256SUMS
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          files: artifacts/*
+          generate_release_notes: true
