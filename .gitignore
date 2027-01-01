@@ -1,0 +1,14 @@
+/target/
+/dist/
+.DS_Store
+# Models and local test media never belong in the repo
+*.tzf
+*.tzf.gz
+*.bin
+*.gguf
+*.onnx
+*.srt
+!packaging/**/*.srt
+.env
+*.key
+*.pem
